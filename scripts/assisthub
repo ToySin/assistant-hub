@@ -18,6 +18,8 @@ Symlink this script onto your PATH so you can invoke it from any cwd:
 from __future__ import annotations
 
 import argparse
+import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -33,6 +35,29 @@ from library.workspace import (  # noqa: E402
 )
 
 
+def _gh_workspaces() -> dict[str, str]:
+    """Return {name: nameWithOwner} for assisthub-ws-* repos on GitHub.
+
+    Requires `gh` CLI authenticated. Returns empty dict on any failure so
+    callers degrade gracefully without a network dependency.
+    """
+    try:
+        result = subprocess.run(
+            ["gh", "repo", "list", "--json", "name,nameWithOwner", "--limit", "200"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if result.returncode != 0:
+            return {}
+        repos = json.loads(result.stdout)
+        return {
+            r["name"][len(WORKSPACE_PREFIX):]: r["nameWithOwner"]
+            for r in repos
+            if r["name"].startswith(WORKSPACE_PREFIX)
+        }
+    except Exception:
+        return {}
+
+
 def cmd_use(args: argparse.Namespace) -> int:
     name = args.name.strip()
     if not name:
@@ -40,9 +65,20 @@ def cmd_use(args: argparse.Namespace) -> int:
         return 1
     target = get_workspaces_root() / f"{WORKSPACE_PREFIX}{name}"
     if not target.is_dir():
-        print(f"workspace not found: {target}", file=sys.stderr)
-        print("create it first with: scripts/new-workspace.sh", file=sys.stderr)
-        return 1
+        gh = _gh_workspaces()
+        if name in gh:
+            print(f"cloning {gh[name]} → {target} …")
+            result = subprocess.run(
+                ["gh", "repo", "clone", gh[name], str(target)],
+                timeout=120,
+            )
+            if result.returncode != 0:
+                print("clone failed", file=sys.stderr)
+                return 1
+        else:
+            print(f"workspace not found locally or on GitHub: {name}", file=sys.stderr)
+            print("create it first with: scripts/new-workspace.sh", file=sys.stderr)
+            return 1
     POINTER_PATH.parent.mkdir(parents=True, exist_ok=True)
     POINTER_PATH.write_text(f"{name}\n")
     print(f"active workspace: {name}")
@@ -60,21 +96,27 @@ def cmd_current(args: argparse.Namespace) -> int:
 
 def cmd_list(args: argparse.Namespace) -> int:
     root = get_workspaces_root()
-    if not root.is_dir():
-        return 0
     try:
         active = get_active_workspace()
     except WorkspaceNotSetError:
         active = None
-    found = False
-    for path in sorted(root.glob(f"{WORKSPACE_PREFIX}*")):
-        if not path.is_dir():
-            continue
-        name = path.name[len(WORKSPACE_PREFIX):]
-        marker = "*" if name == active else " "
-        print(f"{marker} {name}")
-        found = True
-    if not found:
+
+    local_names: set[str] = set()
+    if root.is_dir():
+        for path in sorted(root.glob(f"{WORKSPACE_PREFIX}*")):
+            if not path.is_dir():
+                continue
+            name = path.name[len(WORKSPACE_PREFIX):]
+            local_names.add(name)
+            marker = "*" if name == active else " "
+            print(f"{marker} {name}")
+
+    gh = _gh_workspaces()
+    remote_only = sorted(n for n in gh if n not in local_names)
+    for name in remote_only:
+        print(f"  {name}  [github]")
+
+    if not local_names and not remote_only:
         print("(no workspaces — create one with scripts/new-workspace.sh)")
     return 0
 
